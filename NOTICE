@@ -1,0 +1,21 @@
+Mojora File – source patch edition
+
+Original filex upstream: BRF Tech, Copyright (c) 2026 BRF Tech.
+Source: https://github.com/BRF-Tech/filex
+Release/tag: v0.57.6
+Exact upstream commit: 7f202bf7116f77bacff611a0f3565c15e7f9ed9c
+Original license: MIT (exact upstream LICENSE preserved).
+
+Mojora modifications: Copyright (c) 2026 Mojora AI / Mojtaba Akhundzadeh.
+License for original Mojora contributions: MIT (LICENSE-MOJORA).
+
+This publication is an auditable source patch, not a claim that the
+upstream application was authored by Mojora. The patch incorporates
+short portions of upstream source as context; the BRF Tech copyright
+notice and MIT license continue to apply. Upstream trademarks, artwork,
+plugins, bundled binaries, media, fonts and other software dependencies
+are not redistributed with this patch. Independently obtained upstream
+components retain their respective licenses and copyright notices.
+See DEPENDENCIES.md.
+
+Mojora File is not an official BRF Tech release or endorsed by BRF Tech.

@@ -1,0 +1,1115 @@
+diff --git a/backend/internal/api/handlers/upload_staged_test.go b/backend/internal/api/handlers/upload_staged_test.go
+index 5054ebf9baff4010b037192113cda561ccafe6a5..611a650add22229db6f382785e3198bdb7edd817 100644
+--- a/backend/internal/api/handlers/upload_staged_test.go
++++ b/backend/internal/api/handlers/upload_staged_test.go
+@@ -119,6 +119,9 @@ func newStagedFixtureWith(t *testing.T, tweak func(*api.Deps)) *stagedFixture {
+ 	require.NoError(t, opsSvc.Migrate(context.Background()))
+ 
+ 	cfg := config.Default()
++	// MojoraNAS ships WebDAV and S3 switched off (E-11); the upstream tests
++	// exercise both, so the test servers switch them on as an operator would.
++	cfg.DAV.Enabled, cfg.S3.Enabled = true, true
+ 	cfg.PublicURL = "http://test.local"
+ 	cfg.DataDir = dataDir
+ 	cfg.CORS.AllowedOrigins = []string{"*"}
+diff --git a/backend/internal/config/config.go b/backend/internal/config/config.go
+index be1194bc07406a2dc80cea1dd2b0d84179979347..8a2d4a9826113be5ce58b91bda34d8f652f7c1bc 100644
+--- a/backend/internal/config/config.go
++++ b/backend/internal/config/config.go
+@@ -1020,23 +1020,33 @@ func Default() Config {
+ 		Ops: OpsConfig{
+ 			DeleteWorkers: 4,
+ 		},
++		// MojoraNAS defaults (ADR-003): nothing is switched on that the
++		// operator did not ask for, and nothing calls out to a service of
++		// the filex project - every one of these can still be turned on
++		// deliberately with its FILEX_* variable.
++		//   - Web Push off (would contact the browsers' push services)
++		//   - WebDAV and S3 off until switched on (E-11)
++		//   - no update check against filex.sh: updates are MojoraNAS images
++		//   - storage plugins, app plugins and their update checks off
+ 		Notify: NotifyConfig{
+ 			Enabled: true,
+-			Push:    PushConfig{Enabled: true},
++			Push:    PushConfig{Enabled: false},
+ 		},
+ 		DAV: DAVConfig{
+-			Enabled: true,
++			Enabled: false,
+ 		},
+ 		S3: S3Config{
+-			Enabled: true,
++			Enabled: false,
+ 		},
+ 		Update: UpdateConfig{
+-			Enabled:  true,
+-			Policy:   "manual",
++			Enabled:  false,
++			Policy:   "off",
+ 			Channel:  "stable",
+ 			Interval: 24 * time.Hour,
+ 		},
+-		AppPluginUpdateCheck: true,
++		PluginsDisabled:      true,
++		AppPluginsDisabled:   true,
++		AppPluginUpdateCheck: false,
+ 		PluginRequestTTLDays: 14,
+ 		CoEdit: CoEditConfig{
+ 			Enabled:     true,
+diff --git a/backend/internal/config/config_test.go b/backend/internal/config/config_test.go
+index 9c2156ff2229a0a884ed835a181baf038606d192..ba98fc03f238e67f245f058cc2728d74c984bf74 100644
+--- a/backend/internal/config/config_test.go
++++ b/backend/internal/config/config_test.go
+@@ -254,13 +254,27 @@ func TestDemoModePluginsCanBeForcedOn(t *testing.T) {
+ 	}
+ }
+ 
+-func TestPluginsOnByDefaultWithoutDemo(t *testing.T) {
++// MojoraNAS (ADR-003): storage and app plugins are OFF by default - they run
++// programs on the server and fetch code from outside. FILEX_PLUGINS_DISABLED=0
++// turns them on deliberately.
++func TestPluginsOffByDefault(t *testing.T) {
+ 	cfg, err := Load("")
+ 	if err != nil {
+ 		t.Fatal(err)
+ 	}
++	if !cfg.PluginsDisabled || !cfg.AppPluginsDisabled {
++		t.Fatal("plugins must be off by default on a MojoraNAS instance")
++	}
++	if cfg.AppPluginUpdateCheck || cfg.Update.Enabled || cfg.DAV.Enabled || cfg.S3.Enabled || cfg.Notify.Push.Enabled {
++		t.Fatal("no protocol, update check or push may be on by default")
++	}
++	t.Setenv("FILEX_PLUGINS_DISABLED", "0")
++	cfg, err = Load("")
++	if err != nil {
++		t.Fatal(err)
++	}
+ 	if cfg.PluginsDisabled {
+-		t.Fatal("plugins are on by default on an ordinary instance")
++		t.Fatal("FILEX_PLUGINS_DISABLED=0 must still turn plugins on")
+ 	}
+ }
+ 
+diff --git a/backend/internal/dav/dav.go b/backend/internal/dav/dav.go
+index b3d222c564d4ee4f6dcbb36a48f531b635274baa..335e815f9774154dc00295817e30a070acbf140c 100644
+--- a/backend/internal/dav/dav.go
++++ b/backend/internal/dav/dav.go
+@@ -141,6 +141,8 @@ type Handler struct {
+ // NewHandler builds the /dav handler. The lock system is shared across all
+ // requests (class-2 locks demand server-side state).
+ func NewHandler(cfg Config) *Handler {
++	// MojoraNAS: spools of uploads a crashed process left behind.
++	sweepSpool()
+ 	if cfg.Realm == "" {
+ 		cfg.Realm = "filex"
+ 	}
+@@ -241,6 +243,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+ 	r = noteQuotaAsked(r)
+ 	ctx, note := withNameNote(r.Context())
+ 	r = r.WithContext(ctx)
++	// MojoraNAS: a PUT whose body does not arrive in full is never committed.
++	r = guardBody(r)
+ 	dh := &webdav.Handler{
+ 		Prefix:     base + Prefix,
+ 		FileSystem: newFS(h, p),
+diff --git a/backend/internal/dav/file.go b/backend/internal/dav/file.go
+index 1e2dcef637061578b10c5fd89219d0cf02f25909..5be5e043009f54e1e69ca0a89aec24d10c13b0af 100644
+--- a/backend/internal/dav/file.go
++++ b/backend/internal/dav/file.go
+@@ -291,6 +291,12 @@ func (w *writeFile) Close() error {
+ 		_ = os.Remove(name)
+ 	}()
+ 
++	// MojoraNAS: x/net/webdav closes the file also after a failed body copy
++	// (client gone mid-upload). Committing then would put a partial file
++	// under the real name; refuse instead and leave the target untouched.
++	if uploadIncomplete(w.ctx) {
++		return errUploadIncomplete
++	}
+ 	if _, err := w.tmp.Seek(0, io.SeekStart); err != nil {
+ 		return err
+ 	}
+diff --git a/backend/internal/dav/uploadguard.go b/backend/internal/dav/uploadguard.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..289ace8a1c0842f60f81e99b71c66eb3208a8b07
+--- /dev/null
++++ b/backend/internal/dav/uploadguard.go
+@@ -0,0 +1,104 @@
++package dav
++
++// MojoraNAS data-integrity fix for WebDAV uploads.
++//
++// x/net/webdav's PUT copies the request body into the file the FileSystem
++// opened and then closes it - also when the copy failed because the client
++// hung up mid-upload. writeFile.Close is the commit, so up to filex v0.57.6 a
++// cut upload was committed: a partial file appeared under the real name, or
++// replaced the complete previous one. The guard below watches the body; Close
++// refuses to commit anything it did not see arrive in full.
++
++import (
++	"context"
++	"errors"
++	"io"
++	"net/http"
++	"os"
++	"path/filepath"
++	"strings"
++	"time"
++)
++
++// errUploadIncomplete is what Close returns for a body that did not arrive
++// complete. Nothing is committed.
++var errUploadIncomplete = errors.New("webdav: upload incomplete, nothing written")
++
++type bodyGuardKey struct{}
++
++// bodyGuard wraps a PUT's body and records whether it was read to its end.
++type bodyGuard struct {
++	rc     io.ReadCloser
++	want   int64 // Content-Length, or -1 when the client sent none
++	got    int64
++	failed bool
++	eof    bool
++}
++
++func (g *bodyGuard) Read(p []byte) (int, error) {
++	n, err := g.rc.Read(p)
++	g.got += int64(n)
++	switch {
++	case err == io.EOF:
++		g.eof = true
++	case err != nil:
++		g.failed = true
++	}
++	return n, err
++}
++
++func (g *bodyGuard) Close() error { return g.rc.Close() }
++
++// complete reports whether the whole body arrived: read to its end without a
++// read error and, when a length was declared, exactly that many bytes.
++func (g *bodyGuard) complete() bool {
++	if g.failed {
++		return false
++	}
++	if g.want >= 0 {
++		return g.got == g.want
++	}
++	return g.eof
++}
++
++// guardBody puts a bodyGuard on a PUT request and on its context.
++func guardBody(r *http.Request) *http.Request {
++	if r.Method != http.MethodPut || r.Body == nil || r.Body == http.NoBody {
++		return r
++	}
++	g := &bodyGuard{rc: r.Body, want: r.ContentLength}
++	r = r.WithContext(context.WithValue(r.Context(), bodyGuardKey{}, g))
++	r.Body = g
++	return r
++}
++
++// uploadIncomplete reports whether ctx carries a body guard that did not see
++// its body arrive in full.
++func uploadIncomplete(ctx context.Context) bool {
++	g, ok := ctx.Value(bodyGuardKey{}).(*bodyGuard)
++	return ok && !g.complete()
++}
++
++// spoolMaxAge: a spool file that has not been written to for this long
++// belongs to a process that is gone (an upload in progress keeps its mtime
++// current).
++const spoolMaxAge = 10 * time.Minute
++
++// sweepSpool removes upload spools (filex-dav-*) a crashed process left in
++// the temp directory. Best effort; run once when the handler is built.
++func sweepSpool() {
++	dir := os.TempDir()
++	entries, err := os.ReadDir(dir)
++	if err != nil {
++		return
++	}
++	cutoff := time.Now().Add(-spoolMaxAge)
++	for _, e := range entries {
++		if !strings.HasPrefix(e.Name(), "filex-dav-") {
++			continue
++		}
++		if info, ierr := e.Info(); ierr == nil && info.Mode().IsRegular() && info.ModTime().Before(cutoff) {
++			_ = os.Remove(filepath.Join(dir, e.Name()))
++		}
++	}
++}
+diff --git a/backend/internal/dav/uploadguard_test.go b/backend/internal/dav/uploadguard_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..260cad6e0cc77968e4b254a1cbc71cb2cbecd8d3
+--- /dev/null
++++ b/backend/internal/dav/uploadguard_test.go
+@@ -0,0 +1,68 @@
++package dav
++
++import (
++	"context"
++	"errors"
++	"io"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"testing"
++
++	"github.com/stretchr/testify/assert"
++)
++
++type failingBody struct{ data string }
++
++func (f *failingBody) Read(p []byte) (int, error) {
++	if f.data == "" {
++		return 0, errors.New("connection reset by peer")
++	}
++	n := copy(p, f.data)
++	f.data = f.data[n:]
++	return n, nil
++}
++func (f *failingBody) Close() error { return nil }
++
++func drain(r *http.Request) { _, _ = io.Copy(io.Discard, r.Body) }
++
++func TestBodyGuard_CompleteBody(t *testing.T) {
++	r := guardBody(httptest.NewRequest(http.MethodPut, "/dav/x", strings.NewReader("hello")))
++	drain(r)
++	assert.False(t, uploadIncomplete(r.Context()))
++}
++
++func TestBodyGuard_CutBody(t *testing.T) {
++	r := httptest.NewRequest(http.MethodPut, "/dav/x", nil)
++	r.Body = &failingBody{data: "hel"}
++	r.ContentLength = 5
++	r = guardBody(r)
++	drain(r)
++	assert.True(t, uploadIncomplete(r.Context()), "a read error means the upload did not arrive")
++}
++
++func TestBodyGuard_ShortBody(t *testing.T) {
++	r := httptest.NewRequest(http.MethodPut, "/dav/x", strings.NewReader("hel"))
++	r.ContentLength = 5
++	r = guardBody(r)
++	drain(r)
++	assert.True(t, uploadIncomplete(r.Context()), "fewer bytes than declared is incomplete")
++}
++
++func TestBodyGuard_OnlyPut(t *testing.T) {
++	r := guardBody(httptest.NewRequest(http.MethodGet, "/dav/x", nil))
++	assert.False(t, uploadIncomplete(r.Context()))
++	assert.False(t, uploadIncomplete(context.Background()))
++}
++
++func TestWriteFileClose_RefusesAnIncompleteUpload(t *testing.T) {
++	r := httptest.NewRequest(http.MethodPut, "/dav/x", nil)
++	r.Body = &failingBody{data: "partial"}
++	r.ContentLength = 100
++	r = guardBody(r)
++	drain(r)
++	wf, err := newWriteFile(r.Context(), nil, nil, nil, "x")
++	assert.NoError(t, err)
++	_, _ = wf.Write([]byte("partial"))
++	assert.ErrorIs(t, wf.Close(), errUploadIncomplete, "Close must not commit")
++}
+diff --git a/backend/internal/s3api/checkateof_test.go b/backend/internal/s3api/checkateof_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..d54b93e33afa9216165c30fd83a021cfae0406bb
+--- /dev/null
++++ b/backend/internal/s3api/checkateof_test.go
+@@ -0,0 +1,34 @@
++package s3api
++
++import (
++	"errors"
++	"io"
++	"strings"
++	"testing"
++
++	"github.com/stretchr/testify/assert"
++)
++
++func TestCheckAtEOF_PassesWhenTheCheckPasses(t *testing.T) {
++	c := &checkAtEOF{r: strings.NewReader("abc"), check: func() error { return nil }}
++	b, err := io.ReadAll(c)
++	assert.NoError(t, err)
++	assert.Equal(t, "abc", string(b))
++}
++
++func TestCheckAtEOF_TurnsEOFIntoTheCheckError(t *testing.T) {
++	bad := errors.New("checksum mismatch")
++	c := &checkAtEOF{r: strings.NewReader("abc"), check: func() error { return bad }}
++	_, err := io.ReadAll(c)
++	assert.ErrorIs(t, err, bad, "the consumer sees a failed read, not EOF")
++	assert.ErrorIs(t, c.err, bad)
++	_, err = c.Read(make([]byte, 1))
++	assert.ErrorIs(t, err, bad, "and keeps seeing it")
++}
++
++func TestBodyEndError_Unwraps(t *testing.T) {
++	inner := ErrDecodedLength
++	var be *bodyEndError
++	assert.True(t, errors.As(error(&bodyEndError{err: inner}), &be))
++	assert.ErrorIs(t, &bodyEndError{err: inner}, inner)
++}
+diff --git a/backend/internal/s3api/write.go b/backend/internal/s3api/write.go
+index 88505ee25b0e6a5eb918dc64c70d812e905f7b13..f87a79cf041f1ec0d857b0cd44aef94bc57047ed 100644
+--- a/backend/internal/s3api/write.go
++++ b/backend/internal/s3api/write.go
+@@ -127,12 +127,43 @@ func (h *Handler) putObject(w http.ResponseWriter, r *http.Request, p *protocola
+ 			"could not preserve the existing object: "+err.Error())
+ 		return
+ 	}
+-	if err := writer.Write(ctx, key, hashed, size); err != nil {
++	// ⚠⚠ MojoraNAS: on a driver that writes atomically (local disk) the body
++	// is checked - declared length, chunk framing, the client's checksums -
++	// at its end, BEFORE the driver commits it: a body that fails makes the
++	// Write fail and the previous object stays exactly as it was. Up to filex
++	// v0.57.6 the check ran after the bytes had replaced the object, and a
++	// failure deleted the key: old content gone, new content refused.
++	atomic := storage.WritesAtomically(drv)
++	var src io.Reader = hashed
++	var atEnd *checkAtEOF
++	if atomic {
++		atEnd = &checkAtEOF{r: hashed, check: func() error {
++			if err := bodyFinish(body); err != nil {
++				return &bodyEndError{err: err}
++			}
++			return sums.Verify(trailersOf(body))
++		}}
++		src = atEnd
++	}
++	if err := writer.Write(ctx, key, src, size); err != nil {
++		if atEnd != nil && atEnd.err != nil {
++			// Nothing was committed; the previous object is intact.
++			var be *bodyEndError
++			if errors.As(atEnd.err, &be) {
++				status, code := chunkedError(be.err)
++				WriteError(w, r, status, code, be.err.Error())
++			} else {
++				status, code := checksumErrorCode(atEnd.err)
++				WriteError(w, r, status, code, atEnd.err.Error())
++			}
++			return
++		}
+ 		if bodyMismatched(body) {
+-			// A driver that writes in place (local disk) has already put the
+-			// bytes before the refusal under the key: they are not the object
+-			// the client declared, so they go, as after a failed checksum.
+-			if del, ok := drv.(storage.Deleter); ok {
++			// A driver that writes in place has already put the bytes before
++			// the refusal under the key: they are not the object the client
++			// declared, so they go, as after a failed checksum. An atomic
++			// driver committed nothing, so there is nothing to remove.
++			if del, ok := drv.(storage.Deleter); ok && !atomic {
+ 				_ = del.Delete(context.WithoutCancel(ctx), key)
+ 			}
+ 			status, code := chunkedError(ErrDecodedLength)
+@@ -146,30 +177,35 @@ func (h *Handler) putObject(w http.ResponseWriter, r *http.Request, p *protocola
+ 	// the client declared, so a chunked body has to be exactly that long. A
+ 	// driver that took `size` bytes never looks for the end of the body; this
+ 	// does, and an object whose body went on is removed rather than kept.
+-	if err := bodyFinish(body); err != nil {
+-		if del, ok := drv.(storage.Deleter); ok {
+-			_ = del.Delete(context.WithoutCancel(ctx), key)
++	// (An atomic driver's body was already checked above, before the commit.)
++	if !atomic {
++		if err := bodyFinish(body); err != nil {
++			if del, ok := drv.(storage.Deleter); ok {
++				_ = del.Delete(context.WithoutCancel(ctx), key)
++			}
++			status, code := chunkedError(err)
++			WriteError(w, r, status, code, err.Error())
++			return
+ 		}
+-		status, code := chunkedError(err)
+-		WriteError(w, r, status, code, err.Error())
+-		return
+ 	}
+ 	sum := hex.EncodeToString(digest.Sum(nil))
+ 
+ 	// ⚠⚠ The integrity check the client asked for, before anything downstream
+ 	// believes the object. On a mismatch the bytes are removed rather than
+ 	// left: the object under this key is provably not what the caller sent, and
+-	// keeping it would publish corruption under a name somebody trusts. (The
+-	// overwrite is already destructive by then — every S3 PUT is — so the
+-	// choice is between corrupt bytes and no bytes, and no bytes is the one a
+-	// client can act on.)
+-	if err := sums.Verify(trailersOf(body)); err != nil {
+-		if del, ok := drv.(storage.Deleter); ok {
+-			_ = del.Delete(context.WithoutCancel(ctx), key)
++	// keeping it would publish corruption under a name somebody trusts. (On an
++	// in-place driver the overwrite is already destructive by then, so the
++	// choice is between corrupt bytes and no bytes. An atomic driver ran this
++	// check before the commit, above.)
++	if !atomic {
++		if err := sums.Verify(trailersOf(body)); err != nil {
++			if del, ok := drv.(storage.Deleter); ok {
++				_ = del.Delete(context.WithoutCancel(ctx), key)
++			}
++			status, code := checksumErrorCode(err)
++			WriteError(w, r, status, code, err.Error())
++			return
+ 		}
+-		status, code := checksumErrorCode(err)
+-		WriteError(w, r, status, code, err.Error())
+-		return
+ 	}
+ 
+ 	// ⚠ Bookkeeping on a WithoutCancel context: the bytes are already on the
+@@ -659,3 +695,35 @@ func chunkedError(err error) (int, string) {
+ 		return http.StatusBadRequest, "InvalidRequest"
+ 	}
+ }
++
++// checkAtEOF passes r through and runs check when r reports its end: a
++// failing check replaces io.EOF with its error, so the driver consuming the
++// body sees a failed read and does not commit (MojoraNAS).
++type checkAtEOF struct {
++	r     io.Reader
++	check func() error
++	err   error
++	done  bool
++}
++
++func (c *checkAtEOF) Read(p []byte) (int, error) {
++	n, err := c.r.Read(p)
++	if err == io.EOF && !c.done {
++		c.done = true
++		if cerr := c.check(); cerr != nil {
++			c.err = cerr
++			return n, cerr
++		}
++	}
++	if c.done && c.err != nil {
++		return n, c.err
++	}
++	return n, err
++}
++
++// bodyEndError marks a failure of the body's own end check (bodyFinish), so
++// it is answered with the framing code rather than a checksum code.
++type bodyEndError struct{ err error }
++
++func (e *bodyEndError) Error() string { return e.err.Error() }
++func (e *bodyEndError) Unwrap() error { return e.err }
+diff --git a/backend/internal/server/push_test.go b/backend/internal/server/push_test.go
+index fcd28615724f7ef73c58de9d1f22c286e1a5612a..7193a0be3fceaead78f8651d2afb4a18a1f10b7a 100644
+--- a/backend/internal/server/push_test.go
++++ b/backend/internal/server/push_test.go
+@@ -11,12 +11,16 @@ import (
+ // Web Push as the configuration asks for it (task #191). ⚠ Red on the code
+ // before it: pushConfig does not exist.
+ 
+-func TestPushConfig_OnByDefaultAndOffWhenSwitchedOff(t *testing.T) {
++// MojoraNAS (ADR-003): push is off by default; this test switches it on the
++// way an operator would (FILEX_PUSH_ENABLED=1) and checks the rest unchanged.
++func TestPushConfig_OnWhenSwitchedOnAndOffWhenSwitchedOff(t *testing.T) {
+ 	cfg := config.Default()
++	require.False(t, cfg.Notify.Push.Enabled, "push is off out of the box (MojoraNAS)")
++	cfg.Notify.Push.Enabled = true
+ 	cfg.SecretKey = "s3cret-for-the-test"
+ 	cfg.PublicURL = "https://files.example.com/filex"
+ 	pc := pushConfig(cfg)
+-	require.NotNil(t, pc, "push is on out of the box")
++	require.NotNil(t, pc, "push is on once switched on")
+ 	require.True(t, pc.Box.Enabled())
+ 	require.Equal(t, "https://files.example.com", pc.Subject)
+ 	require.NoError(t, pc.Endpoints.Check("https://fcm.googleapis.com/fcm/send/x"))
+diff --git a/backend/internal/storage/driver.go b/backend/internal/storage/driver.go
+index 85573af1aabd6faf9668c9b95b14911e73b8ee74..155be47ed735bcf57a90877952866526e2a278eb 100644
+--- a/backend/internal/storage/driver.go
++++ b/backend/internal/storage/driver.go
+@@ -128,6 +128,40 @@ type Writer interface {
+ 	Write(ctx context.Context, path string, r io.Reader, size int64) error
+ }
+ 
++// AtomicWriter is a Writer whose Write either puts the complete new object
++// in place or leaves whatever was at the path untouched: a failed, cut or
++// refused write never leaves partial bytes under the name. A caller must
++// therefore NOT delete the key after a failed Write on such a driver - what
++// is there is the previous object, intact (MojoraNAS data-integrity fix).
++type AtomicWriter interface {
++	Writer
++	WritesAtomically() bool
++}
++
++// RootChecker is a driver that can tell whether its storage root is there at
++// all (MojoraNAS). A local storage whose disk is not mounted has no root; the
++// sync must then not read "empty" as "everything was deleted".
++type RootChecker interface {
++	RootAvailable() error
++}
++
++// ErrRootUnavailable: the storage root does not exist (disk not mounted).
++var ErrRootUnavailable = errors.New("storage root unavailable")
++
++// RootAvailable asks d, when it can say; drivers that cannot are assumed up.
++func RootAvailable(d any) error {
++	if rc, ok := d.(RootChecker); ok {
++		return rc.RootAvailable()
++	}
++	return nil
++}
++
++// WritesAtomically reports whether d is an AtomicWriter that says so.
++func WritesAtomically(d any) bool {
++	a, ok := d.(AtomicWriter)
++	return ok && a.WritesAtomically()
++}
++
+ // RangeReader adds ranged (partial) reads, so a caller can fetch a byte
+ // window without pulling the whole object. Implemented only by backends
+ // that can genuinely start a transfer at an offset — a driver that
+diff --git a/backend/internal/storage/drivers/local/atomic_write_test.go b/backend/internal/storage/drivers/local/atomic_write_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..684bddb11a47500c030ccc7c7951b1b9b3f2238c
+--- /dev/null
++++ b/backend/internal/storage/drivers/local/atomic_write_test.go
+@@ -0,0 +1,130 @@
++package local
++
++// MojoraNAS: the local driver's Write is atomic. These tests pin the
++// guarantees the P1 integrity tests found missing in filex v0.57.6.
++
++import (
++	"context"
++	"errors"
++	"io"
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++
++	"github.com/brf-tech/filex/backend/internal/storage"
++	"github.com/brf-tech/filex/backend/internal/syspath"
++)
++
++// cutReader yields n bytes of 'x' and then fails, like a body whose client
++// hung up.
++type cutReader struct{ n int }
++
++func (c *cutReader) Read(p []byte) (int, error) {
++	if c.n <= 0 {
++		return 0, errors.New("connection reset")
++	}
++	k := min(len(p), c.n)
++	for i := range p[:k] {
++		p[i] = 'x'
++	}
++	c.n -= k
++	return k, nil
++}
++
++func readAll(t *testing.T, d *Driver, p string) string {
++	t.Helper()
++	rc, err := d.Read(context.Background(), p)
++	require.NoError(t, err)
++	defer rc.Close()
++	b, err := io.ReadAll(rc)
++	require.NoError(t, err)
++	return string(b)
++}
++
++func TestWrite_CutBodyKeepsThePreviousFile(t *testing.T) {
++	d := newDriver(t)
++	ctx := context.Background()
++	require.NoError(t, d.Write(ctx, "doc.txt", strings.NewReader("version one"), 11))
++
++	err := d.Write(ctx, "doc.txt", &cutReader{n: 1 << 20}, 4<<20)
++	require.Error(t, err)
++	assert.Equal(t, "version one", readAll(t, d, "doc.txt"), "a cut overwrite must leave the old content")
++}
++
++func TestWrite_CutBodyOfANewFileLeavesNothing(t *testing.T) {
++	d := newDriver(t)
++	err := d.Write(context.Background(), "new.bin", &cutReader{n: 1 << 20}, 4<<20)
++	require.Error(t, err)
++	_, statErr := os.Stat(filepath.Join(d.root, "new.bin"))
++	assert.True(t, os.IsNotExist(statErr), "no partial file under the final name")
++}
++
++func TestWrite_LeavesNoTemporaryFolderBehind(t *testing.T) {
++	d := newDriver(t)
++	ctx := context.Background()
++	require.NoError(t, d.Write(ctx, "a.txt", strings.NewReader("a"), 1))
++	_ = d.Write(ctx, "b.txt", &cutReader{n: 10}, 100)
++	_, err := os.Stat(filepath.Join(d.root, syspath.UploadTmp))
++	assert.True(t, os.IsNotExist(err), "the temporary folder is removed once empty")
++}
++
++func TestWrite_KeepsTheFileMode(t *testing.T) {
++	d := newDriver(t)
++	ctx := context.Background()
++	require.NoError(t, d.Write(ctx, "m.txt", strings.NewReader("1"), 1))
++	require.NoError(t, os.Chmod(filepath.Join(d.root, "m.txt"), 0o640))
++	require.NoError(t, d.Write(ctx, "m.txt", strings.NewReader("2"), 1))
++	fi, err := os.Stat(filepath.Join(d.root, "m.txt"))
++	require.NoError(t, err)
++	assert.Equal(t, os.FileMode(0o640), fi.Mode().Perm())
++	assert.Equal(t, "2", readAll(t, d, "m.txt"))
++}
++
++func TestWrite_RefusesAFolderTarget(t *testing.T) {
++	d := newDriver(t)
++	require.NoError(t, os.Mkdir(filepath.Join(d.root, "dir"), 0o755))
++	err := d.Write(context.Background(), "dir", strings.NewReader("x"), 1)
++	require.Error(t, err)
++	fi, statErr := os.Stat(filepath.Join(d.root, "dir"))
++	require.NoError(t, statErr)
++	assert.True(t, fi.IsDir())
++}
++
++func TestInit_SweepsStaleTemporaryFiles(t *testing.T) {
++	d := newDriver(t)
++	tmp := filepath.Join(d.root, syspath.UploadTmp)
++	require.NoError(t, os.MkdirAll(tmp, 0o700))
++	stale := filepath.Join(tmp, "w-stale")
++	require.NoError(t, os.WriteFile(stale, []byte("left by a crash"), 0o600))
++	old := mustOld(t)
++	require.NoError(t, os.Chtimes(stale, old, old))
++	fresh := filepath.Join(tmp, "w-fresh")
++	require.NoError(t, os.WriteFile(fresh, []byte("in progress"), 0o600))
++
++	d.sweepTmp()
++	_, err := os.Stat(stale)
++	assert.True(t, os.IsNotExist(err), "a stale temporary file is removed")
++	_, err = os.Stat(fresh)
++	assert.NoError(t, err, "a write in progress is left alone")
++}
++
++func TestDriver_WritesAtomically(t *testing.T) {
++	assert.True(t, newDriver(t).WritesAtomically())
++}
++
++func mustOld(t *testing.T) time.Time {
++	t.Helper()
++	return time.Now().Add(-2 * tmpMaxAge)
++}
++
++func TestRootAvailable_FalseWhenTheRootIsGone(t *testing.T) {
++	d := newDriver(t)
++	require.NoError(t, d.RootAvailable())
++	require.NoError(t, os.RemoveAll(d.root))
++	assert.ErrorIs(t, d.RootAvailable(), storage.ErrRootUnavailable, "an unmounted disk has no root")
++}
+diff --git a/backend/internal/storage/drivers/local/local.go b/backend/internal/storage/drivers/local/local.go
+index 4ea02b5a729af4102b44570b7637b2f6c541a718..fe60c5ec7cbcd6fccaf669630dfd469cad231e8d 100644
+--- a/backend/internal/storage/drivers/local/local.go
++++ b/backend/internal/storage/drivers/local/local.go
+@@ -24,11 +24,13 @@ import (
+ 	"path"
+ 	"path/filepath"
+ 	"strings"
++	"syscall"
+ 	"time"
+ 
+ 	"github.com/brf-tech/filex/backend/internal/diskfree"
+ 	"github.com/brf-tech/filex/backend/internal/regfile"
+ 	"github.com/brf-tech/filex/backend/internal/storage"
++	"github.com/brf-tech/filex/backend/internal/syspath"
+ )
+ 
+ // The driver's two containment refusals. They are separate sentinels because
+@@ -114,6 +116,7 @@ func (d *Driver) Init(_ context.Context, cfg map[string]any) error {
+ 		d.realRoot = abs
+ 	}
+ 	d.followSymlinks, _ = cfg["follow_symlinks"].(bool)
++	d.sweepTmp()
+ 	return nil
+ }
+ 
+@@ -601,6 +604,13 @@ func (d *Driver) ReadRange(_ context.Context, p string, off, length int64) (io.R
+ }
+ 
+ // Write implements storage.Writer.
++//
++// ⚠⚠ MojoraNAS: the write is atomic (writeAtomic). Up to filex v0.57.6 it
++// opened the target with O_TRUNC and copied into it: a client that hung up,
++// a crash, or a full disk left a truncated file under the real name - the
++// previous content already gone - and a reader could see the half-written
++// bytes. Now the new content only ever replaces the old one complete and
++// flushed; a cut body leaves the previous file exactly as it was.
+ func (d *Driver) Write(_ context.Context, p string, r io.Reader, _ int64) error {
+ 	// ⚠ derefLeaf, not nodeLeaf: os.Create on an existing symlink writes
+ 	// THROUGH it. A link planted at an upload path would otherwise let an
+@@ -612,24 +622,163 @@ func (d *Driver) Write(_ context.Context, p string, r io.Reader, _ int64) error
+ 	if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
+ 		return err
+ 	}
+-	f, err := createRegular(abs)
++	return writeAtomic(d.tmpDir(), abs, r)
++}
++
++// WritesAtomically implements storage.AtomicWriter: a failed Write leaves the
++// previous file untouched, so callers must not delete it afterwards.
++func (d *Driver) WritesAtomically() bool { return true }
++
++// RootAvailable implements storage.RootChecker (MojoraNAS): the configured root
++// must exist and be a folder. On MojoraNAS the root is a folder ON the disk, so
++// an unmounted disk has none - and the sync must not take that for "empty".
++func (d *Driver) RootAvailable() error {
++	fi, err := os.Stat(d.root)
++	if err != nil || !fi.IsDir() {
++		return fmt.Errorf("%w: %s", storage.ErrRootUnavailable, d.root)
++	}
++	return nil
++}
++
++// tmpDir is where writes in progress live: on the storage's own filesystem,
++// so the final rename is atomic, inside a folder every surface hides.
++func (d *Driver) tmpDir() string { return filepath.Join(d.root, syspath.UploadTmp) }
++
++// tmpMaxAge is how old an entry in tmpDir must be before Init removes it. An
++// upload in progress keeps its file's mtime current; one that has not been
++// written to for an hour belongs to a process that is gone.
++const tmpMaxAge = time.Hour
++
++// sweepTmp removes what crashed writes left in tmpDir. Best effort.
++func (d *Driver) sweepTmp() {
++	dir := d.tmpDir()
++	entries, err := os.ReadDir(dir)
++	if err != nil {
++		return
++	}
++	cutoff := time.Now().Add(-tmpMaxAge)
++	for _, e := range entries {
++		if info, ierr := e.Info(); ierr == nil && info.Mode().IsRegular() && info.ModTime().Before(cutoff) {
++			_ = os.Remove(filepath.Join(dir, e.Name()))
++		}
++	}
++}
++
++// writeAtomic puts the whole of r at abs or nothing: the bytes go to a fresh
++// file in tmpDir, are fsynced, the file is renamed over abs and the directory
++// is fsynced. Any error before the rename removes the temporary file and
++// leaves abs as it was. A target that is not a regular file (pipe, device,
++// socket) is refused as before (issue #38).
++func writeAtomic(tmpDir, abs string, r io.Reader) error {
++	mode := os.FileMode(0o644)
++	if fi, err := os.Lstat(abs); err == nil {
++		if !fi.Mode().IsRegular() {
++			if fi.IsDir() {
++				return fmt.Errorf("%w: %q is a folder", storage.ErrKindConflict, filepath.Base(abs))
++			}
++			return fmt.Errorf("%w: %q is not a regular file", storage.ErrKindConflict, filepath.Base(abs))
++		}
++		mode = fi.Mode().Perm()
++	}
++	tmp, err := createTemp(tmpDir)
+ 	if err != nil {
+ 		return err
+ 	}
+-	defer f.Close()
+-	_, err = io.Copy(f, r)
++	name := tmp.Name()
++	done := false
++	defer func() {
++		if !done {
++			_ = tmp.Close()
++			_ = os.Remove(name)
++		}
++		// The folder only exists while a write is in progress: an empty one
++		// is removed (a concurrent write keeps it, the remove then fails).
++		_ = os.Remove(tmpDir)
++	}()
++	if _, err := io.Copy(tmp, r); err != nil {
++		return err
++	}
++	if err := tmp.Chmod(mode); err != nil {
++		return err
++	}
++	if err := tmp.Sync(); err != nil {
++		return err
++	}
++	if err := tmp.Close(); err != nil {
++		return err
++	}
++	if err := os.Rename(name, abs); err != nil {
++		// tmpDir on another filesystem than the target (a mount inside the
++		// storage, a followed link): stage next to the target instead.
++		if !errors.Is(err, syscall.EXDEV) {
++			return err
++		}
++		if err := stageBeside(name, abs, mode); err != nil {
++			return err
++		}
++	}
++	done = true
++	_ = os.Remove(name)
++	syncDir(filepath.Dir(abs))
++	return nil
++}
++
++// createTemp makes the temporary file in tmpDir, creating the folder. A
++// concurrent write may remove the (then empty) folder between the two steps,
++// so a vanished folder is created again and the attempt repeated.
++func createTemp(tmpDir string) (*os.File, error) {
++	var err error
++	for range 3 {
++		if err = os.MkdirAll(tmpDir, 0o700); err != nil {
++			return nil, err
++		}
++		var f *os.File
++		if f, err = os.CreateTemp(tmpDir, "w-*"); err == nil || !errors.Is(err, fs.ErrNotExist) {
++			return f, err
++		}
++	}
++	return nil, err
++}
++
++// stageBeside copies the finished temporary file next to abs and renames it
++// over abs - the cross-filesystem fallback of writeAtomic.
++func stageBeside(name, abs string, mode os.FileMode) error {
++	src, err := os.Open(name)
++	if err != nil {
++		return err
++	}
++	defer src.Close()
++	side, err := os.CreateTemp(filepath.Dir(abs), syspath.UploadTmp+"-*")
++	if err != nil {
++		return err
++	}
++	sideName := side.Name()
++	_, err = io.Copy(side, src)
++	if err == nil {
++		err = side.Chmod(mode)
++	}
++	if err == nil {
++		err = side.Sync()
++	}
++	if cerr := side.Close(); err == nil {
++		err = cerr
++	}
++	if err == nil {
++		err = os.Rename(sideName, abs)
++	}
++	if err != nil {
++		_ = os.Remove(sideName)
++	}
+ 	return err
+ }
+ 
+-// createRegular is os.Create that refuses to write onto a named pipe, socket
+-// or device sitting at the path. os.Create on a pipe nobody reads blocks
+-// forever, and on a device it writes to the device (issue #38).
+-func createRegular(abs string) (*os.File, error) {
+-	f, err := regfile.OpenFile(abs, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o666)
+-	if errors.Is(err, regfile.ErrNotRegular) {
+-		return nil, fmt.Errorf("%w: %q is not a regular file", storage.ErrKindConflict, filepath.Base(abs))
++// syncDir flushes a directory entry change (the rename) to disk. Best effort:
++// not every platform can fsync a directory.
++func syncDir(dir string) {
++	if f, err := os.Open(dir); err == nil {
++		_ = f.Sync()
++		_ = f.Close()
+ 	}
+-	return f, err
+ }
+ 
+ // SetMtime implements storage.Toucher.
+@@ -714,7 +863,7 @@ func (d *Driver) Copy(ctx context.Context, src, dst string) error {
+ 	if info.IsDir() {
+ 		return d.copyTree(a, b)
+ 	}
+-	return copyFile(a, b)
++	return d.copyFile(a, b)
+ }
+ 
+ // Delete implements storage.Deleter.
+@@ -751,7 +900,7 @@ func (d *Driver) Mkdir(_ context.Context, p string) error {
+ // fsnotify watcher can attach to it.
+ func (d *Driver) Root() string { return d.root }
+ 
+-func copyFile(src, dst string) error {
++func (d *Driver) copyFile(src, dst string) error {
+ 	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+ 		return err
+ 	}
+@@ -760,13 +909,8 @@ func copyFile(src, dst string) error {
+ 		return err
+ 	}
+ 	defer in.Close()
+-	out, err := createRegular(dst)
+-	if err != nil {
+-		return err
+-	}
+-	defer out.Close()
+-	_, err = io.Copy(out, in)
+-	return err
++	// MojoraNAS: a copy onto an existing file is atomic too.
++	return writeAtomic(d.tmpDir(), dst, in)
+ }
+ 
+ // copyTree copies a directory recursively.
+@@ -818,7 +962,7 @@ func (d *Driver) copyTree(src, dst string) error {
+ 			d.skipSpecial(p, info.Mode())
+ 			return nil
+ 		}
+-		return copyFile(p, target)
++		return d.copyFile(p, target)
+ 	})
+ }
+ 
+diff --git a/backend/internal/storage/replicated.go b/backend/internal/storage/replicated.go
+index bc260f7ce78e05f3eedbdf9307910e9f309849ff..45c43459b46d768ab1890147cacbb9a1734d9200 100644
+--- a/backend/internal/storage/replicated.go
++++ b/backend/internal/storage/replicated.go
+@@ -380,6 +380,12 @@ func (r *ReplicatedDriver) Write(ctx context.Context, path string, body io.Reade
+ 	return nil
+ }
+ 
++// RootAvailable is the primary's (MojoraNAS).
++func (r *ReplicatedDriver) RootAvailable() error { return RootAvailable(r.primary) }
++
++// WritesAtomically is the primary's: a failed Write never reached the replica.
++func (r *ReplicatedDriver) WritesAtomically() bool { return WritesAtomically(r.primary) }
++
+ // afterWrite fans a write that landed on the primary out to the replica.
+ // Shared by Write and CompleteMultipart (replicated_shape.go).
+ func (r *ReplicatedDriver) afterWrite(path string) {
+diff --git a/backend/internal/sync/poll.go b/backend/internal/sync/poll.go
+index 90b3f88b432b45c402921f4375ea401b8bad8848..079e67714e6a7eea26f4943a0d15fac375798cc8 100644
+--- a/backend/internal/sync/poll.go
++++ b/backend/internal/sync/poll.go
+@@ -101,6 +101,15 @@ func (s *storageSyncer) run(ctx context.Context) error {
+ 	// tombstone-pass would then re-delete the nodes the walk just
+ 	// resurrected — exactly the loop we hit on s3-test://.
+ 	runStart := time.Now().Truncate(time.Second)
++	// MojoraNAS: no run at all while the storage root is missing (disk not
++	// mounted). Up to filex v0.57.6 such a run saw zero entries, the next one
++	// passed the 70 % guard against that zero, and the catalogue rows - shares,
++	// comments, version records - were dropped; the files came back as new rows.
++	if err := storage.RootAvailable(s.driver); err != nil {
++		slog.Warn("sync: storage root unavailable, run skipped",
++			slog.String("storage", s.storage.Name), slog.String("err", err.Error()))
++		return err
++	}
+ 	prevSeen, _ := s.previousSeenCount(ctx)
+ 	run, err := s.store.CreateSyncRun(ctx, s.storage.ID, s.storage.LastSyncToken)
+ 	if err != nil {
+diff --git a/backend/internal/sync/rescan.go b/backend/internal/sync/rescan.go
+index c3b2802b50db5eecd4b3a0be8c03c1c9774c01b3..2d5d449dc7a60375514aec8c06c2159d1175f414 100644
+--- a/backend/internal/sync/rescan.go
++++ b/backend/internal/sync/rescan.go
+@@ -110,6 +110,10 @@ func (w *Worker) RescanFolder(ctx context.Context, storageID int64, dir string)
+ }
+ 
+ func (s *storageSyncer) rescanFolder(ctx context.Context, dir string) (FolderRescan, error) {
++	// MojoraNAS: never judge a folder against a storage whose root is gone.
++	if err := storage.RootAvailable(s.driver); err != nil {
++		return FolderRescan{}, err
++	}
+ 	res := FolderRescan{Path: dir}
+ 	if !s.runMu.TryLock() {
+ 		return res, ErrRunInProgress
+diff --git a/backend/internal/syspath/syspath.go b/backend/internal/syspath/syspath.go
+index ba5ec847cac43164efe166ef3ae03ca8742b3d0c..cd30d50b10fb0d5f07a8a3bb47845e5aef414ff9 100644
+--- a/backend/internal/syspath/syspath.go
++++ b/backend/internal/syspath/syspath.go
+@@ -80,6 +80,12 @@ const (
+ 	// lets its owner's editor save it, and acl.Set gives everybody else — an
+ 	// administrator included — no access to it at all.
+ 	Drafts = ".filex-drafts"
++	// UploadTmp holds a write in progress on a local disk (MojoraNAS): the
++	// bytes go to `.filex-tmp/<random>` on the same filesystem, are flushed,
++	// and only then renamed over the target, so a cut, crashed or refused
++	// write never leaves a partial file under the real name. Sealed: nobody
++	// lists, serves or syncs it.
++	UploadTmp = ".filex-tmp"
+ )
+ 
+ // KeepMarker is the zero-byte file filex writes into a folder it creates, so a
+@@ -103,7 +109,7 @@ const E2EKeyFile = ".filex-e2e.json"
+ 
+ // dirs is the closed set, in the order web/tests/lib/internalPaths.test.ts
+ // expects to read it. Keep the declaration on one line — that test parses it.
+-var dirs = []string{Trash, Versions, Thumbs, OpenWith, Drafts}
++var dirs = []string{Trash, Versions, Thumbs, OpenWith, Drafts, UploadTmp}
+ 
+ // Dirs returns the internal directory names. A copy: callers cannot edit the
+ // set by appending to what they were handed.
+@@ -116,7 +122,7 @@ func Dirs() []string {
+ // IsDirName reports whether one path segment names an internal directory.
+ func IsDirName(name string) bool {
+ 	switch strings.TrimSpace(name) {
+-	case Trash, Versions, Thumbs, OpenWith, Drafts:
++	case Trash, Versions, Thumbs, OpenWith, Drafts, UploadTmp:
+ 		return true
+ 	}
+ 	return false
+@@ -211,7 +217,7 @@ func Hidden(rel string) bool {
+ func Sealed(rel string) bool {
+ 	for _, seg := range segments(rel) {
+ 		switch seg {
+-		case Trash, Versions, Thumbs, Drafts:
++		case Trash, Versions, Thumbs, Drafts, UploadTmp:
+ 			return true
+ 		}
+ 	}
+diff --git a/backend/internal/testutil/testutil.go b/backend/internal/testutil/testutil.go
+index 2cfc903c6b098643e911321034d1d67cb77a747a..6c6c73e04aabe05129847f5d7d178ea492cb2fe2 100644
+--- a/backend/internal/testutil/testutil.go
++++ b/backend/internal/testutil/testutil.go
+@@ -200,6 +200,9 @@ func NewTestServerWith(t *testing.T, cfgMutate func(*config.Config), depsMutate
+ 	}
+ 
+ 	cfg := config.Default()
++	// MojoraNAS ships WebDAV and S3 switched off (E-11); the upstream tests
++	// exercise both, so the test servers switch them on as an operator would.
++	cfg.DAV.Enabled, cfg.S3.Enabled = true, true
+ 	cfg.PublicURL = "http://test.local"
+ 	// Tighten CORS so cors middleware doesn't echo arbitrary origins back.
+ 	cfg.CORS.AllowedOrigins = []string{"*"}
+diff --git a/backend/internal/update/manifest.go b/backend/internal/update/manifest.go
+index adc939ab23896da47ec2c747caf26d9e07cc1b5c..aec899a56b8d87ba3441ecbb57638b6d272ba039 100644
+--- a/backend/internal/update/manifest.go
++++ b/backend/internal/update/manifest.go
+@@ -1,6 +1,7 @@
+ package update
+ 
+ import (
++	"errors"
+ 	"context"
+ 	"encoding/json"
+ 	"fmt"
+@@ -92,6 +93,9 @@ func (r Release) IsSecurity() bool { return strings.EqualFold(r.Severity, "secur
+ // only the User-Agent below.
+ const DefaultManifestURL = "https://filex.sh/updates/stable.json"
+ 
++// ErrNoManifestURL: no FILEX_UPDATE_MANIFEST_URL is configured (MojoraNAS).
++var ErrNoManifestURL = errors.New("update: no manifest URL configured (set FILEX_UPDATE_MANIFEST_URL)")
++
+ // userAgent identifies the querying install so the endpoint's access log can
+ // show adoption. It carries the version and nothing else: no host, no license,
+ // no instance id. Deliberate — an update check must not become a beacon.
+@@ -101,8 +105,10 @@ func userAgent(current string) string { return "filex-updater/" + current }
+ // with no outbound network must not log errors every hour, so callers treat a
+ // fetch error as "unknown", not as a fault.
+ func Fetch(ctx context.Context, client *http.Client, url, currentVersion string) (*Manifest, error) {
++	// MojoraNAS: no silent fallback to the filex project's server. An update
++	// check only ever asks a manifest the operator named (our own mirror).
+ 	if url == "" {
+-		url = DefaultManifestURL
++		return nil, ErrNoManifestURL
+ 	}
+ 	if client == nil {
+ 		client = &http.Client{Timeout: 10 * time.Second}
+diff --git a/packages/core/src/lib/internalPaths.ts b/packages/core/src/lib/internalPaths.ts
+index 9997a120277d4077cd26ad43b15e463156a8a358..8995d1dd4b8a5414e7c20f5e39c9e5d1bdf8f3a8 100644
+--- a/packages/core/src/lib/internalPaths.ts
++++ b/packages/core/src/lib/internalPaths.ts
+@@ -21,7 +21,7 @@
+  */
+ 
+ /** The internal directory names, in syspath.go's order. */
+-export const INTERNAL_DIR_NAMES = ['.filex-trash', '.versions', '.thumbs', '.filex-open', '.filex-drafts'] as const;
++export const INTERNAL_DIR_NAMES = ['.filex-trash', '.versions', '.thumbs', '.filex-open', '.filex-drafts', '.filex-tmp'] as const;
+ 
+ /** The drafts area (issue #71, syspath.Drafts): where a new document lives
+  *  until its first save, `.filex-drafts/<user id>/<key>/<name>`. */

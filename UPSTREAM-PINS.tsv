@@ -1,0 +1,8 @@
+git_blob_sha1	path
+b2d150a7ebcf46f7c3373df246cabb5bdc8f1779	LICENSE
+36a3cdf874be18eb49b0f35e901785dbafc02abb	backend/go.mod
+f529781e33869afb5ed29aae7870aa174f9a2685	backend/go.sum
+ebbadc959a06aa0b5f0eed509a9de4608b56b95b	pnpm-lock.yaml
+fb5a8ee185b7771f16ff1aa56dc753dc6bb73156	backend/internal/thumb/svgwasm/NOTICE
+d645695673349e3947e8e5ae42332d0ac3164cd7	packages/core/src/assets/fonts/LICENSE-Apache-2.0.txt
+6e5220c9576d98dfc684e550ddf0d87f68b3edc5	packages/core/src/assets/fonts/LICENSE-OFL-1.1.txt
